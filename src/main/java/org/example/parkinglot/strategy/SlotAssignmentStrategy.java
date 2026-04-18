@@ -7,11 +7,22 @@ import org.example.parkinglot.model.VehicleType;
 import java.util.List;
 
 /**
- * Defines how a vehicle is matched to an available parking slot.
+ * Strategy pattern contract for slot assignment.
  *
- * Implementations control two orthogonal concerns:
- *   1. Which slot sizes are physically compatible with a given vehicle type.
- *   2. Which single slot should be chosen from the compatible candidates.
+ * <p>This interface is the single extension point for slot-assignment policy.
+ * Swapping the implementation injected into the lot changes the entire
+ * vehicle-to-slot matching behaviour without touching any other class.
+ *
+ * <p>Implementations control two orthogonal concerns:
+ *   1. <b>Compatibility</b> — which slot sizes are physically usable by a given vehicle type.
+ *      Returning more than one size enables the "fallback" behaviour where a smaller
+ *      vehicle accepts a larger slot when its preferred size is full.
+ *   2. <b>Selection</b> — given the already-filtered candidate list, which single slot
+ *      to assign. This is where policies such as "nearest slot", "least-recently-used",
+ *      or "lowest floor first" live.
+ *
+ * <p>To add a new assignment policy (e.g. VIP-reserved slots, EV-priority lanes),
+ * implement this interface and wire the new class into the lot at construction time.
  */
 public interface SlotAssignmentStrategy {
 

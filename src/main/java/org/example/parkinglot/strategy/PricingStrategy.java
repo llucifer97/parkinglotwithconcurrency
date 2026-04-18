@@ -8,7 +8,24 @@ import java.time.Instant;
 import java.util.List;
 
 /**
- * Defines how a parking fee is computed for a completed stay.
+ * Strategy pattern contract for fee calculation.
+ *
+ * <p>This interface is the single extension point for pricing logic.
+ * Injecting a different implementation into the lot changes how fees are
+ * computed lot-wide without modifying the checkout or ticketing code.
+ *
+ * <p>All implementations share two invariants:
+ * <ul>
+ *   <li>A stay that falls within the grace period must produce a zero-charge
+ *       {@link org.example.parkinglot.model.PricingBreakdown}.</li>
+ *   <li>The returned breakdown must never be null; an empty line list with
+ *       {@code BigDecimal.ZERO} total is the correct representation of a free exit.</li>
+ * </ul>
+ *
+ * <p>To add a new pricing model (e.g. per-minute billing, daily caps, loyalty discounts),
+ * implement this interface and inject the new class into the lot at construction time.
+ * Existing implementations may be used as a reference for the grace-period and
+ * ceiling-rounding conventions.
  *
  * Implementations may use slab-based rates, flat rates, or any other
  * pricing model. They must honour the grace period: if the stay duration

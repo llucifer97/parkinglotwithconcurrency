@@ -6,15 +6,20 @@ import java.math.BigDecimal;
 import java.util.UUID;
 
 /**
- * Stub implementation of {@link PaymentGateway} representing an external payment
- * processor (e.g. Stripe, Razorpay, PayU).
+ * Adapter (stub) for external payment processors such as Stripe, Razorpay, or PayU.
  *
- * <p>In production this class would construct an HTTPS request to the processor's
- * REST API, handle network timeouts, parse the response body, and translate
- * provider-specific error codes into {@link PaymentResult} values.
- * For now it simulates a successful response with a randomly generated transaction id
- * so that the rest of the system can be developed and tested end-to-end without
- * a live gateway dependency.
+ * <p><b>Design pattern — Adapter:</b> In production each payment provider has its own
+ * SDK, authentication scheme, request/response shape, and error codes. This class is
+ * the adapter that hides all of those provider-specific details behind the uniform
+ * {@link PaymentGateway} interface. The rest of the system never sees a Stripe
+ * {@code Charge} object or a Razorpay {@code Payment} response — it only sees
+ * a {@link PaymentResult}, which this adapter constructs after translating the
+ * provider's native types.
+ *
+ * <p><b>Current state (stub):</b> The class simulates a successful gateway response
+ * with a randomly generated transaction id so that the checkout flow can be developed
+ * and tested end-to-end without a live network dependency. Swapping this stub for a
+ * real HTTP implementation requires changing only this class.
  *
  * <p><b>TODO (production):</b> Replace the body of {@link #charge} with an HTTP client
  * call (e.g. {@code java.net.http.HttpClient} or Apache HttpClient), add retry logic
@@ -37,7 +42,11 @@ public class ExternalPaymentGateway implements PaymentGateway {
      */
     @Override
     public PaymentResult charge(BigDecimal amount, PaymentMethod method, String idempotencyKey) {
-        // Simulated response — replace with actual HTTP call in production.
+        // Simulated response — replace with an actual HTTP call in production.
+        // The "ext-" prefix distinguishes external gateway transactions from cash
+        // transactions ("cash-") in audit logs and settlement reports.
+        // Hyphens are stripped from the UUID to produce a compact, URL-safe token
+        // that mirrors the alphanumeric format most payment providers use for txn ids.
         String txnId = "ext-" + UUID.randomUUID().toString().replace("-", "");
         return PaymentResult.success(txnId);
     }

@@ -13,8 +13,18 @@ import org.example.parkinglot.strategy.SlotAssignmentStrategy;
 import java.util.List;
 
 /**
- * Handles vehicle entry: duplicate-entry guard, slot assignment with CAS retry,
- * and ticket creation.
+ * Orchestrates the vehicle-entry workflow and owns the concurrency contract for slot assignment.
+ *
+ * <p><b>Architectural role:</b> This is the write-path entry point. It is the only place in the
+ * system that creates tickets and transitions slots from AVAILABLE to OCCUPIED, so it is the
+ * correct layer at which to enforce the "one slot per vehicle" invariant.
+ *
+ * <p><b>Pattern — optimistic concurrency (CAS loop):</b> Rather than holding a pessimistic lock
+ * across the read-then-write sequence, we read a candidate slot optimistically and then attempt
+ * a compare-and-swap on its version field. If the CAS fails it means another thread beat us to
+ * that slot, so we discard our stale candidate and re-query — at most {@value MAX_CAS_RETRIES}
+ * times. This keeps the happy path lock-free while still guaranteeing correctness under
+ * concurrent load.
  */
 public class EntryService {
 
@@ -58,20 +68,29 @@ public class EntryService {
             throw new DuplicateTicketException(licensePlate);
         }
 
+        // Ask the strategy which slot sizes this vehicle type may legally use.
+        // Computed once outside the loop because vehicle type never changes across retries.
         List<SlotSize> compatibleSizes = assignmentStrategy.compatibleSizes(vehicleType);
 
         for (int attempt = 0; attempt < MAX_CAS_RETRIES; attempt++) {
+            // Re-query on every attempt so we never operate on a slot list that has already
+            // been partially consumed by concurrent threads since the last iteration.
             List<ParkingSlot> available = slotRepository.findAvailableByBuildingAndSizes(buildingId, compatibleSizes);
 
             if (available.isEmpty()) {
+                // No slots exist at all for this vehicle type — no point retrying.
                 throw new LotFullException(vehicleType);
             }
 
+            // Delegate the "which slot" decision to the strategy (e.g. nearest-gate, smallest-fit).
             ParkingSlot chosen = assignmentStrategy.selectSlot(available);
             if (chosen == null) {
                 throw new LotFullException(vehicleType);
             }
 
+            // Critical section: the version field acts as an optimistic lock.
+            // occupySlot issues "UPDATE … WHERE id=? AND version=?" — if another thread
+            // already incremented the version, the update affects 0 rows and returns false.
             boolean acquired = slotRepository.occupySlot(chosen.getId(), chosen.getVersion());
             if (acquired) {
                 ParkingTicket ticket = new ParkingTicket(buildingId, chosen.getId(),
@@ -79,9 +98,10 @@ public class EntryService {
                 ticketRepository.save(ticket);
                 return ticket;
             }
-            // CAS failed — another thread grabbed this slot; retry with a fresh query
+            // CAS failed — another thread grabbed this slot between our read and write; retry with a fresh query.
         }
 
+        // All retries exhausted, which indicates extreme contention (very rare in practice).
         throw new RuntimeException("Failed to assign slot after retries");
     }
 }

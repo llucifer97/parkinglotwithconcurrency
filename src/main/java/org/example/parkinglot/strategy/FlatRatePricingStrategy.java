@@ -12,12 +12,21 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * A simplified pricing strategy that applies a single flat rate per hour for
+ * Concrete {@link PricingStrategy} that applies a single flat rate per hour for
  * every vehicle type, ignoring any configured slabs.
  *
+ * <p><b>Design pattern — Strategy:</b> This class demonstrates how the Strategy pattern
+ * makes pricing models interchangeable. Replacing {@link HourlySlabPricingStrategy}
+ * with this class at lot construction time switches the entire lot to flat-rate billing
+ * without any change to checkout, service, or controller code.
+ * It is also the simplest possible implementation to verify that the pattern wiring
+ * (injection, interface contract, grace-period invariant) works correctly.
+ *
  * <p>The total billable hours equals the stay duration rounded up to the nearest
- * whole hour (ceiling). If the stay duration is within the grace period the
- * charge is zero.
+ * whole hour (ceiling). The {@code slabs} parameter from the interface is intentionally
+ * ignored — this strategy's rate is fixed at construction time and applies uniformly
+ * regardless of how long the vehicle stays. If the stay duration is within the grace
+ * period the charge is zero, honouring the interface contract.
  */
 public class FlatRatePricingStrategy implements PricingStrategy {
 
@@ -46,11 +55,16 @@ public class FlatRatePricingStrategy implements PricingStrategy {
 
         long totalMinutes = Duration.between(entryTime, exitTime).toMinutes();
 
+        // Grace period: a stay shorter than or equal to the threshold exits for free.
+        // Using <= rather than < means a stay of exactly gracePeriodMinutes is also free,
+        // matching operator intent (e.g. "first 15 minutes free" includes the 15th minute).
         if (totalMinutes <= gracePeriodMinutes) {
             return new PricingBreakdown(Collections.<SlabLine>emptyList(), BigDecimal.ZERO);
         }
 
         // Ceiling division: any partial hour counts as a full billable hour.
+        // e.g. 61 minutes → 2 billable hours (not 1), consistent with industry norms
+        // and with the per-slab rounding in HourlySlabPricingStrategy.
         long billableHours = (totalMinutes + 59L) / 60L;
 
         BigDecimal total = ratePerHour.multiply(BigDecimal.valueOf(billableHours));

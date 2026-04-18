@@ -15,21 +15,27 @@ import java.util.List;
 import java.util.stream.Collectors;
 
 /**
- * Computes parking fees using an ordered list of hourly rate slabs.
+ * Concrete {@link PricingStrategy} that computes parking fees using an ordered list
+ * of hourly rate slabs, where each slab covers a specific duration window.
  *
- * <p>Algorithm:
+ * <p><b>Design pattern — Strategy:</b> This is one interchangeable pricing algorithm.
+ * Swap it for {@link FlatRatePricingStrategy} (or any other implementation) at lot
+ * construction time to change pricing system-wide. No calling code needs to change.
+ *
+ * <p><b>Algorithm (all arithmetic is done in minutes to avoid floating-point drift):</b>
  * <ol>
  *   <li>Compute total duration in minutes. If it is within the grace period, return a
- *       zero-charge breakdown immediately.</li>
+ *       zero-charge breakdown immediately — the customer pays nothing.</li>
  *   <li>Sort slabs by {@code fromHour} ascending (defensive copy; the caller should
- *       already supply them sorted).</li>
+ *       already supply them sorted, but sorting here makes the strategy self-contained).</li>
  *   <li>Walk each slab and calculate how many whole or partial hours of the stay fall
- *       within {@code [fromHour, toHour)}. The last slab (toHour == null) is open-ended
- *       and absorbs all remaining hours.</li>
- *   <li>Partial hours within a slab are rounded up (ceiling) before multiplying by
- *       the slab rate.</li>
- *   <li>Each contributing slab produces one {@link SlabLine}; slabs with zero hours
- *       are omitted from the breakdown.</li>
+ *       within {@code [fromHour*60, toHour*60)}. The last slab (toHour == null) is
+ *       open-ended and absorbs all remaining time, no matter how long the stay.</li>
+ *   <li>Partial hours within each slab are rounded up (ceiling) independently before
+ *       multiplying by that slab's rate. Rounding per-slab rather than on the total
+ *       means a 61-minute stay spanning two slabs may round up in both slabs.</li>
+ *   <li>Each slab that contributes at least one billable minute produces a
+ *       {@link SlabLine}; slabs not reached by the stay are silently skipped.</li>
  * </ol>
  */
 public class HourlySlabPricingStrategy implements PricingStrategy {
@@ -39,14 +45,18 @@ public class HourlySlabPricingStrategy implements PricingStrategy {
                                       Instant exitTime, List<PricingSlab> slabs,
                                       int gracePeriodMinutes) {
 
+        // Minute precision avoids floating-point drift when slicing stays across slab boundaries.
         long totalMinutes = Duration.between(entryTime, exitTime).toMinutes();
 
+        // Grace period check: a short stop (e.g. immediate exit after entry mistake) is free.
         if (totalMinutes <= gracePeriodMinutes) {
             return new PricingBreakdown(Collections.<SlabLine>emptyList(), BigDecimal.ZERO);
         }
 
         // Work in exact minutes to preserve fractional-hour boundaries per slab.
         // Each slab boundary is expressed in whole hours → convert to minutes for comparison.
+        // Sorting here makes this strategy self-contained even if the caller passes
+        // an unsorted list, without mutating the caller's collection.
         List<PricingSlab> ordered = slabs.stream()
                 .sorted(Comparator.comparingInt(PricingSlab::getFromHour))
                 .collect(Collectors.toList());
@@ -55,18 +65,27 @@ public class HourlySlabPricingStrategy implements PricingStrategy {
         BigDecimal total = BigDecimal.ZERO;
 
         for (PricingSlab slab : ordered) {
+            // Convert the slab's hour boundary to minutes so all comparisons stay in the
+            // same unit throughout the loop body.
             long slabStartMinutes = (long) slab.getFromHour() * 60L;
 
             // If the stay hasn't reached this slab's start, nothing to charge here.
+            // Because slabs are sorted, no subsequent slab can apply either — but we
+            // continue rather than break so future slabs with unusual fromHour values
+            // (e.g. non-contiguous gaps) are still evaluated correctly.
             if (totalMinutes <= slabStartMinutes) {
                 continue;
             }
 
+            // A null toHour marks the last (open-ended) slab that absorbs all remaining
+            // time, no matter how long the vehicle stays. Long.MAX_VALUE is safe here
+            // because minutesInSlab is capped by Math.min with the finite totalMinutes.
             long slabEndMinutes = slab.getToHour() != null
                     ? (long) slab.getToHour() * 60L
                     : Long.MAX_VALUE;
 
-            // Minutes of the stay that fall within [slabStart, slabEnd).
+            // Clamp the stay to the slab's window: we only bill for the portion of
+            // the stay that falls within [slabStart, slabEnd), not the entire stay.
             long minutesInSlab = Math.min(totalMinutes, slabEndMinutes) - slabStartMinutes;
 
             if (minutesInSlab <= 0) {
@@ -74,6 +93,8 @@ public class HourlySlabPricingStrategy implements PricingStrategy {
             }
 
             // Ceiling division: round any partial hour up to a full billable hour.
+            // Rounding is applied per slab independently, so a 61-minute stay spanning
+            // two slabs can incur a rounding surcharge in each slab separately.
             long billableHours = (minutesInSlab + 59L) / 60L;
 
             BigDecimal slabCharge = slab.getRatePerHour()

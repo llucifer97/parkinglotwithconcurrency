@@ -13,11 +13,18 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
- * Provides slot availability information for a building.
+ * Read-only query service that surfaces current slot availability for a building.
  *
- * In production these reads would typically be served from a cache (e.g. Redis)
- * that is updated by slot-state-change events. Here they query the repository
- * directly, which is acceptable for the in-memory simulation.
+ * <p><b>Architectural role:</b> Availability is a read-heavy, latency-sensitive concern — UIs
+ * and kiosk displays poll it frequently. Isolating it in its own service makes it easy to
+ * add a caching layer without touching any write-path code.
+ *
+ * <p><b>Caching note:</b> In production this service would sit behind a short-TTL cache
+ * (e.g. Caffeine in-process or Redis for multi-instance deployments, ~2 s TTL). Slot-state
+ * changes written by EntryService and PaymentService would either invalidate the cache entry
+ * or publish an event that refreshes it. That design keeps read traffic off the primary
+ * database while still converging to the true count within a few seconds. For this
+ * in-memory simulation the repository is queried directly, which is equivalent.
  */
 public class AvailabilityService {
 
@@ -35,9 +42,13 @@ public class AvailabilityService {
      * @return map of slot size to available count
      */
     public Map<SlotSize, Long> getAvailability(String buildingId) {
+        // Fetch across all sizes in one repository call to avoid N round-trips per size enum value.
         List<SlotSize> allSizes = Arrays.asList(SlotSize.values());
         List<ParkingSlot> available = slotRepository.findAvailableByBuildingAndSizes(buildingId, allSizes);
 
+        // Group in-memory rather than issuing a COUNT-per-size query; at typical lot scales
+        // (hundreds of slots) this is cheaper than the extra query overhead, and it works
+        // identically whether the repository is a database or an in-memory map.
         return available.stream()
                 .collect(Collectors.groupingBy(ParkingSlot::getSlotSize, Collectors.counting()));
     }

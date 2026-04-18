@@ -14,6 +14,27 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * Demo driver for the parking-lot system.
+ *
+ * <p>This class is the single entry point used to exercise the full feature set of the
+ * parking-lot domain without any external framework (Spring, Guice, etc.). It wires every
+ * collaborator by hand (pure constructor injection), seeds realistic test data, and then
+ * runs five self-contained scenarios in sequence:
+ *
+ * <ol>
+ *   <li><b>Happy path</b> — entry, exit, and payment in the normal flow.</li>
+ *   <li><b>Fallback slot assignment</b> — a motorcycle overflows its preferred SMALL slots
+ *       and is placed in a MEDIUM slot instead.</li>
+ *   <li><b>Duplicate-ticket guard</b> — the same plate cannot enter twice in the same building
+ *       while it still holds an active ticket.</li>
+ *   <li><b>Payment idempotency</b> — replaying a payment request with an identical idempotency
+ *       key returns the original record instead of charging twice.</li>
+ *   <li><b>Concurrency stress test</b> — 20 threads race to claim 5 slots simultaneously,
+ *       verifying the CAS-based optimistic-locking strategy in EntryService prevents any
+ *       double-assignment.</li>
+ * </ol>
+ */
 public class Main {
 
     private static final String BUILDING_ID = "bld-001";
@@ -24,6 +45,9 @@ public class Main {
         System.out.println("=== Parking Lot System Demo ===\n");
 
         // --- Bootstrap repositories ---
+        // Each repository is an in-memory implementation of its interface. Swapping to a
+        // database-backed implementation requires only changing these four lines — every
+        // service above this point depends only on the interface, not the concrete class.
         InMemoryParkingSlotRepository slotRepo = new InMemoryParkingSlotRepository();
         InMemoryParkingTicketRepository ticketRepo = new InMemoryParkingTicketRepository();
         InMemoryPaymentRepository paymentRepo = new InMemoryPaymentRepository();
@@ -33,11 +57,17 @@ public class Main {
         seedPricingSlabs(slabRepo);
 
         // --- Bootstrap strategies and gateways ---
+        // Strategies are stateless and injected rather than hard-coded inside services so
+        // the assignment and pricing rules can be varied at construction time (e.g. in tests).
         SlotAssignmentStrategy assignmentStrategy = new FallbackSlotAssignmentStrategy();
         PricingStrategy pricingStrategy = new HourlySlabPricingStrategy();
+        // CashPaymentGateway is the concrete PaymentGateway; any other processor (card, UPI)
+        // implementing the same interface can be substituted here without touching the service.
         PaymentGateway paymentGateway = new CashPaymentGateway();
 
         // --- Bootstrap services ---
+        // All dependencies flow in through constructors — no static state, no service-locator.
+        // The 15 passed to ExitService is the grace-period minutes before billing starts.
         EntryService entryService = new EntryService(slotRepo, ticketRepo, assignmentStrategy);
         ExitService exitService = new ExitService(ticketRepo, slabRepo, pricingStrategy, 15);
         PaymentService paymentService = new PaymentService(paymentRepo, ticketRepo, slotRepo, paymentGateway);
@@ -45,6 +75,10 @@ public class Main {
 
         // =====================================================
         // Demo 1: Happy path - entry, exit, payment
+        // WHAT: A single vehicle parks, triggers exit billing, and pays successfully.
+        // WHY:  Validates the end-to-end state machine — ticket transitions from ACTIVE
+        //       to PENDING_PAYMENT to PAID, and the slot is freed after payment so the
+        //       availability count recovers to its starting value.
         // =====================================================
         System.out.println("--- Demo 1: Happy Path ---");
         printAvailability(availabilityService);
@@ -70,6 +104,11 @@ public class Main {
 
         // =====================================================
         // Demo 2: Fallback - motorcycle in a MEDIUM slot
+        // WHAT: All 5 SMALL slots are filled by motorcycles; a 6th motorcycle is then
+        //       issued a ticket and lands in a MEDIUM slot instead.
+        // WHY:  Proves that FallbackSlotAssignmentStrategy correctly widens its search
+        //       to the next compatible size class rather than rejecting the vehicle
+        //       outright when its preferred size is exhausted.
         // =====================================================
         System.out.println("\n--- Demo 2: Fallback Slot Assignment ---");
         List<ParkingTicket> bikeTickets = new ArrayList<ParkingTicket>();
@@ -93,6 +132,10 @@ public class Main {
 
         // =====================================================
         // Demo 3: Duplicate ticket rejection
+        // WHAT: The same license plate attempts to enter twice before the first ticket
+        //       has been paid and closed; the second attempt throws DuplicateTicketException.
+        // WHY:  Ensures the system never ties two active slots to one vehicle, which would
+        //       corrupt slot availability counts and revenue tracking.
         // =====================================================
         System.out.println("\n--- Demo 3: Duplicate Ticket Guard ---");
         ParkingTicket t = entryService.issueTicket(BUILDING_ID, "KA09DUP001", VehicleType.CAR, "gate-north-1");
@@ -108,6 +151,12 @@ public class Main {
 
         // =====================================================
         // Demo 4: Payment idempotency
+        // WHAT: The same payment request is submitted twice using an identical idempotency
+        //       key; both calls return a Payment object with the same ID.
+        // WHY:  Network retries and client timeouts must not result in a vehicle being
+        //       charged more than once. The idempotency key lets PaymentService short-circuit
+        //       on the second call and return the already-persisted Payment without hitting
+        //       the gateway again.
         // =====================================================
         System.out.println("\n--- Demo 4: Payment Idempotency ---");
         ParkingTicket t2 = entryService.issueTicket(BUILDING_ID, "KA09IDEMP", VehicleType.CAR, "gate-north-1");
@@ -121,6 +170,12 @@ public class Main {
 
         // =====================================================
         // Demo 5: Concurrency Stress Test
+        // WHAT: 20 threads simultaneously attempt to claim 5 freshly-created slots.
+        // WHY:  Validates that EntryService's optimistic-locking (CAS) loop prevents
+        //       any slot from being assigned to more than one vehicle even when all
+        //       threads read the same "available" snapshot before any writes land.
+        //       Expected outcome: exactly 5 successes, 15 LotFullException rejections,
+        //       and 0 double-assignments.
         // =====================================================
         System.out.println("\n--- Demo 5: Concurrency Stress Test ---");
         runConcurrencyTest(slotRepo, ticketRepo, assignmentStrategy);
@@ -148,10 +203,25 @@ public class Main {
 
         int numThreads = 20;
         ExecutorService executor = Executors.newFixedThreadPool(numThreads);
+
+        // CountDownLatch(1) acts as a synchronized start pistol. Every thread blocks on
+        // startGun.await() after being submitted, so they are all scheduled and waiting
+        // before any of them begins the actual slot-claim. A single countDown() releases
+        // all of them simultaneously, maximising contention and making the test meaningful.
         CountDownLatch startGun = new CountDownLatch(1);
+
+        // AtomicInteger provides lock-free, thread-safe increment via compare-and-swap.
+        // Using plain int++ here would introduce a data race because read-increment-write
+        // is not atomic across threads without explicit synchronisation.
         AtomicInteger successCount = new AtomicInteger(0);
         AtomicInteger lotFullCount = new AtomicInteger(0);
         AtomicInteger otherErrors = new AtomicInteger(0);
+
+        // ConcurrentHashMap is used as a thread-safe set to detect double-assignment.
+        // putIfAbsent atomically inserts (slotId -> plate) only when the key is absent,
+        // and returns the previous value if the key already existed. A non-null return
+        // value means two threads were both handed the same slot — the invariant violation
+        // we are trying to prove cannot happen.
         ConcurrentHashMap<String, String> slotToPlate = new ConcurrentHashMap<String, String>();
 
         List<Future<?>> futures = new ArrayList<Future<?>>();
@@ -184,6 +254,8 @@ public class Main {
             }));
         }
 
+        // Release all waiting threads at once. The latch count drops to zero, unblocking
+        // every thread's startGun.await() call in the same JVM scheduling quantum.
         startGun.countDown();
         for (Future<?> f : futures) {
             f.get(10, TimeUnit.SECONDS);

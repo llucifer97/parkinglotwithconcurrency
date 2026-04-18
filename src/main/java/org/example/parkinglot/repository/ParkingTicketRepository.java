@@ -4,6 +4,11 @@ import org.example.parkinglot.model.ParkingTicket;
 
 /**
  * Persistence contract for {@link ParkingTicket} entities.
+ *
+ * <p><b>Architectural role:</b> Acts as the source of truth for whether a vehicle
+ * is currently inside a building. The {@link #findActiveByBuildingAndPlate} query
+ * is the gatekeeper that prevents a second ticket from being issued for a vehicle
+ * that has not yet exited, enforcing the one-session-per-vehicle-per-building invariant.
  */
 public interface ParkingTicketRepository {
 
